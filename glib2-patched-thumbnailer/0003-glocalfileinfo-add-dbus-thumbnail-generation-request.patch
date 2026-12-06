@@ -1,307 +1,466 @@
 From 26e26aa7db761e3b92177907da26e752a0b8a9cc Mon Sep 17 00:00:00 2001
 From: Dudemanguy <random342@airmail.cc>
 Date: Fri, 20 Sep 2024 12:50:10 -0500
-Subject: [PATCH 1/1] glocalfileinfo: add dbus thumbnail generation requests
+Subject: [PATCH 1/1] gio: generate thumbnails on cache misses and reuse cached results
 
-Send a dbus signal to thumbnailing generators so they can make
-thumbnails if needed.
+Request thumbnails from the freedesktop D-Bus service only when a thumbnail
+path is requested and no valid cached result is available. Match the requested
+size, wait for the corresponding request handle, and bound the wait for a
+stalled service. Avoid forced content-type attributes and their leaked matcher.
+
+Accept the fractional Thumb::MTime values written by Tumbler while preserving
+whole-second cache validation and strict validation of malformed timestamps.
+Prefer a valid smaller thumbnail over an outdated larger one. Include verifier
+regression tests for fractional timestamps and invalid metadata.
 
 Co-authored-by: ahoka <ahodesuka@users.noreply.github.com>
 ---
- gio/glocalfileinfo.c | 190 +++++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 181 insertions(+), 9 deletions(-)
-
 diff --git a/gio/glocalfileinfo.c b/gio/glocalfileinfo.c
-index eea266813..07cc073cd 100644
 --- a/gio/glocalfileinfo.c
 +++ b/gio/glocalfileinfo.c
-@@ -65,6 +65,12 @@
+@@ -63,6 +63,12 @@
+ #ifdef G_OS_UNIX
+ #include <unistd.h>
  #include "glib-unix.h"
++#endif
++
++#ifdef HAVE_DBUS1
++#include "gdbusaddress.h"
++#include "gdbusconnection.h"
++#include "gdbusproxy.h"
  #endif
  
-+#ifdef HAVE_DBUS1
-+#include <gio/gdbusproxy.h>
-+#include <gio/gio.h>
-+#include <glib-object.h>
-+#endif /* HAVE_DBUS1 */
-+
  #include "glib-private.h"
- 
- #include "thumbnail-verify.h"
-@@ -102,6 +108,15 @@
- #include "gcontenttypeprivate.h"
- #include "glibintl.h"
+@@ -1299,7 +1305,7 @@
+ static char *
+ get_content_type (const char          *basename,
+ 		  const char          *path,
+-		  GLocalFileStat      *statbuf,
++		  const GLocalFileStat *statbuf,
+ 		  gboolean             is_symlink,
+ 		  gboolean             symlink_broken,
+ 		  GFileQueryInfoFlags  flags,
+@@ -1417,18 +1423,164 @@
+   g_return_val_if_reached (NULL);
+ }
  
 +#ifdef HAVE_DBUS1
++#define THUMBNAILER_TIMEOUT_MSEC 30000
++
 +typedef struct
 +{
 +  GMainLoop *mainloop;
 +  guint32 handle;
 +  gboolean success;
-+  const char *error_message;
 +} ThumbnailerState;
-+#endif /* HAVE_DBUS1 */
- 
- #ifndef G_OS_WIN32
- 
-@@ -1417,18 +1432,145 @@ get_thumbnail_dirname_from_size (ThumbnailSize size)
-   g_return_val_if_reached (NULL);
- }
- 
-+#ifdef HAVE_DBUS1
++
 +static void
 +thumbnailer_signal_cb (GDBusProxy *proxy,
-+                       gchar *sender_name,
-+                       gchar *signal_name,
-+                       GVariant *parameters,
-+                       gpointer thumbnailer_state)
++                       gchar      *sender_name,
++                       gchar      *signal_name,
++                       GVariant   *parameters,
++                       gpointer    user_data)
 +{
-+  ThumbnailerState *state = (ThumbnailerState *) thumbnailer_state;
-+  guint32 signal_handle;
-+  const gchar **uris;
++  ThumbnailerState *state = user_data;
++  guint32 handle;
 +
-+  if (g_strcmp0 (signal_name, "Error") == 0)
++  if ((g_str_equal (signal_name, "Ready") &&
++       g_variant_is_of_type (parameters, G_VARIANT_TYPE ("(uas)"))) ||
++      (g_str_equal (signal_name, "Error") &&
++       g_variant_is_of_type (parameters, G_VARIANT_TYPE ("(uasis)"))) ||
++      (g_str_equal (signal_name, "Finished") &&
++       g_variant_is_of_type (parameters, G_VARIANT_TYPE ("(u)"))))
 +    {
-+      g_variant_get (parameters, "(uasis)", &signal_handle, NULL, NULL, &state->error_message);
-+      state->success = FALSE;
-+    }
-+  else if (g_strcmp0 (signal_name, "Ready") == 0)
-+    {
-+      g_variant_get (parameters, "(u^as)", &signal_handle, &uris);
-+      state->success = TRUE;
-+    }
-+  else if (g_strcmp0 (signal_name, "Finished") == 0)
-+    {
-+      g_main_loop_quit (state->mainloop);
++      g_variant_get_child (parameters, 0, "u", &handle);
++
++      /* Other clients may be thumbnailing at the same time. In particular,
++       * their Finished signals must not end our wait before our file is saved.
++       */
++      if (handle != state->handle)
++        return;
++
++      if (g_str_equal (signal_name, "Ready"))
++        state->success = TRUE;
++      else if (g_str_equal (signal_name, "Error"))
++        state->success = FALSE;
++      else
++        g_main_loop_quit (state->mainloop);
 +    }
 +}
 +
 +static gboolean
-+generate_thumbnail (const char *uri, const char *mime_type)
++thumbnailer_timeout_cb (gpointer user_data)
 +{
-+  GMainContext *thread_context;
-+  GDBusConnection *connection;
++  ThumbnailerState *state = user_data;
++
++  state->success = FALSE;
++  g_main_loop_quit (state->mainloop);
++  return G_SOURCE_REMOVE;
++}
++
++static gboolean
++generate_thumbnail (const char *uri,
++                    const char *mime_type,
++                    const char *flavor)
++{
++  GMainContext *context;
++  GDBusConnection *connection = NULL;
 +  GDBusProxy *proxy = NULL;
 +  GVariant *result = NULL;
++  GSource *timeout = NULL;
 +  GError *error = NULL;
-+  gchar *address = NULL;
-+  ThumbnailerState state;
-+  const gchar *uris[2] = { uri, NULL };
-+  const gchar *mime_types[2] = { mime_type, NULL };
++  char *address = NULL;
++  ThumbnailerState state = { 0 };
++  const char *uris[] = { uri, NULL };
++  const char *mime_types[] = { mime_type, NULL };
 +
-+  thread_context = g_main_context_new ();
-+  state.mainloop = g_main_loop_new (thread_context, FALSE);
-+  state.success = FALSE;
++  context = g_main_context_new ();
++  g_main_context_push_thread_default (context);
++  state.mainloop = g_main_loop_new (context, FALSE);
 +
-+  address = g_dbus_address_get_for_bus_sync (G_BUS_TYPE_SESSION, NULL, NULL);
-+  if (!address)
-+    {
-+      g_warning ("generate_thumbnail (): g_dbus_address_get_for_bus_sync failed");
-+      goto done;
-+    }
++  address = g_dbus_address_get_for_bus_sync (G_BUS_TYPE_SESSION, NULL, &error);
++  if (address == NULL)
++    goto out;
 +
++  /* Use a private connection so signals are dispatched on this worker's
++   * context rather than an application's possibly blocked main context.
++   */
 +  connection = g_dbus_connection_new_for_address_sync (
 +      address,
 +      G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION | G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT,
-+      NULL,
-+      NULL,
-+      &error);
++      NULL, NULL, &error);
++  if (connection == NULL)
++    goto out;
 +
-+  g_main_context_push_thread_default (thread_context);
 +  proxy = g_dbus_proxy_new_sync (connection,
 +                                 G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES,
 +                                 NULL,
 +                                 "org.freedesktop.thumbnails.Thumbnailer1",
 +                                 "/org/freedesktop/thumbnails/Thumbnailer1",
 +                                 "org.freedesktop.thumbnails.Thumbnailer1",
-+                                 NULL,
-+                                 &error);
-+  if (!proxy)
-+    {
-+      g_warning ("generate_thumbnail (): g_dbus_proxy_new_sync failed");
-+      goto done;
-+    }
-+  else
-+    g_debug ("generate_thumbnail (): connected to D-Bus");
++                                 NULL, &error);
++  if (proxy == NULL)
++    goto out;
 +
-+  g_signal_connect (G_OBJECT (proxy), "g-signal",
-+                    G_CALLBACK (thumbnailer_signal_cb), &state);
++  g_signal_connect (proxy, "g-signal", G_CALLBACK (thumbnailer_signal_cb), &state);
 +
-+  result = g_dbus_proxy_call_sync (proxy,
-+                                   "Queue",
++  result = g_dbus_proxy_call_sync (proxy, "Queue",
 +                                   g_variant_new ("(^as^asssu)",
-+                                                  uris,
-+                                                  mime_types,
-+                                                  "normal",
-+                                                  "default",
-+                                                  0),
++                                                  uris, mime_types, flavor,
++                                                  "default", 0),
 +                                   G_DBUS_CALL_FLAGS_NONE,
-+                                   -1,
-+                                   NULL,
-+                                   &error);
-+  if (!result || error)
-+    {
-+      g_warning ("generate_thumbnail (): g_dbus_proxy_call_sync() failed: %s", error->message);
-+      goto done;
-+    }
-+  g_variant_get (result, "(u)", &(state.handle));
-+  g_variant_unref (result);
-+  // block until the loop is terminated in thumbnailer_signal_cb ()
++                                   THUMBNAILER_TIMEOUT_MSEC, NULL, &error);
++  if (result == NULL)
++    goto out;
++
++  g_variant_get (result, "(u)", &state.handle);
++
++  /* A crashed or unresponsive thumbnailer must not occupy a GIO worker
++   * indefinitely. Attach the timeout to the context used by the proxy.
++   */
++  timeout = g_timeout_source_new (THUMBNAILER_TIMEOUT_MSEC);
++  g_source_set_callback (timeout, thumbnailer_timeout_cb, &state, NULL);
++  g_source_attach (timeout, context);
 +  g_main_loop_run (state.mainloop);
 +
-+done:
-+  if (address)
-+    g_free (address);
-+
-+  if (proxy)
-+    g_object_unref (proxy);
-+
-+  if (connection)
-+    g_object_unref (connection);
-+
-+  g_main_loop_unref (state.mainloop);
-+  g_main_context_pop_thread_default (thread_context);
-+  g_main_context_unref (thread_context);
-+
-+  if (state.success)
++out:
++  if (error != NULL)
++    g_debug ("Thumbnail request for %s failed: %s", uri, error->message);
++  g_clear_error (&error);
++  if (timeout != NULL)
 +    {
-+      g_debug ("generate_thumbnail (): Thumbnail generated for %s", uris[0]);
-+      return TRUE;
++      g_source_destroy (timeout);
++      g_source_unref (timeout);
 +    }
-+  else
-+    return FALSE;
++  g_clear_pointer (&result, g_variant_unref);
++  g_clear_object (&proxy);
++  if (connection != NULL)
++    {
++      g_dbus_connection_close_sync (connection, NULL, NULL);
++      g_object_unref (connection);
++    }
++  g_free (address);
++  g_main_loop_unref (state.mainloop);
++  g_main_context_pop_thread_default (context);
++  g_main_context_unref (context);
++
++  return state.success;
 +}
 +#endif /* HAVE_DBUS1 */
 +
  /* @stat_buf is the pre-calculated result of stat(path), or %NULL if that failed. */
  static void
--get_thumbnail_attributes (const char     *path,
--                          GFileInfo      *info,
-+get_thumbnail_attributes (const char *path,
-+                          GFileInfo *info,
+ get_thumbnail_attributes (const char     *path,
+                           GFileInfo      *info,
                            const GLocalFileStat *stat_buf,
 -                          ThumbnailSize   size)
-+                          ThumbnailSize size,
-+                          gboolean generate)
++                          ThumbnailSize   size,
++                          gboolean        generate)
  {
    GChecksum *checksum;
    const char *dirname;
    char *uri;
    char *filename = NULL;
    char *basename;
-+  const char *content_type;
++  gboolean valid = FALSE;
    guint32 failed_attr_id;
    guint32 is_valid_attr_id;
    guint32 path_attr_id;
-@@ -1505,6 +1647,7 @@ get_thumbnail_attributes (const char     *path,
-       _g_file_info_set_attribute_byte_string_by_id (info, path_attr_id, filename);
-       _g_file_info_set_attribute_boolean_by_id (info, is_valid_attr_id,
-                                                 thumbnail_verify (filename, uri, stat_buf));
-+      generate = FALSE;
+@@ -1479,14 +1631,17 @@
+                                    "thumbnails", dirname, basename,
+                                    NULL);
+ 
+-      if (!g_file_test (filename, G_FILE_TEST_IS_REGULAR))
++      if (g_file_test (filename, G_FILE_TEST_IS_REGULAR))
++        valid = thumbnail_verify (filename, uri, stat_buf);
++      else
+         g_clear_pointer (&filename, g_free);
      }
    else
      {
-@@ -1519,9 +1662,26 @@ get_thumbnail_attributes (const char     *path,
-           _g_file_info_set_attribute_boolean_by_id (info, failed_attr_id, TRUE);
-           _g_file_info_set_attribute_boolean_by_id (info, is_valid_attr_id,
-                                                     thumbnail_verify (filename, uri, stat_buf));
-+          generate = FALSE;
++      char *fallback = NULL;
+       gssize i;
+ 
+-      for (i = THUMBNAIL_SIZE_LAST - 1; i >= 0 ; i--)
++      for (i = THUMBNAIL_SIZE_LAST - 1; i >= THUMBNAIL_SIZE_NORMAL; i--)
+         {
+           filename = g_build_filename (g_get_user_cache_dir (),
+                                        "thumbnails",
+@@ -1494,17 +1649,31 @@
+                                        basename,
+                                       NULL);
+           if (g_file_test (filename, G_FILE_TEST_IS_REGULAR))
+-            break;
++            {
++              valid = thumbnail_verify (filename, uri, stat_buf);
++              if (valid || stat_buf == NULL)
++                break;
++
++              /* A stale larger thumbnail must not hide a valid smaller one.
++               * Preserve the largest stale path if none of the sizes is valid.
++               */
++              if (fallback == NULL)
++                fallback = g_steal_pointer (&filename);
++            }
+ 
+           g_clear_pointer (&filename, g_free);
          }
++
++      if (filename == NULL)
++        filename = g_steal_pointer (&fallback);
++      g_free (fallback);
      }
  
-+  if (generate)
-+    {
-+#ifdef HAVE_DBUS1
-+      content_type = g_file_info_get_content_type (info);
-+      if (content_type)
-+        {
-+          g_debug ("invoking Freedesktop Thumbnailer for %s (%s)", uri, content_type);
-+          if (generate_thumbnail (uri, content_type))
-+            {
-+              /* Now that the thumbnail is generated, find it. */
-+              get_thumbnail_attributes (path, info, stat_buf, size, FALSE);
-+            }
-+        }
-+#endif /* HAVE_DBUS1 */
-+    }
+   if (filename)
+     {
+       _g_file_info_set_attribute_byte_string_by_id (info, path_attr_id, filename);
+-      _g_file_info_set_attribute_boolean_by_id (info, is_valid_attr_id,
+-                                                thumbnail_verify (filename, uri, stat_buf));
++      _g_file_info_set_attribute_boolean_by_id (info, is_valid_attr_id, valid);
++      generate = generate && !valid;
+     }
+   else
+     {
+@@ -1516,11 +1685,38 @@
+ 
+       if (g_file_test (filename, G_FILE_TEST_IS_REGULAR))
+         {
++          valid = thumbnail_verify (filename, uri, stat_buf);
 +
+           _g_file_info_set_attribute_boolean_by_id (info, failed_attr_id, TRUE);
+-          _g_file_info_set_attribute_boolean_by_id (info, is_valid_attr_id,
+-                                                    thumbnail_verify (filename, uri, stat_buf));
++          _g_file_info_set_attribute_boolean_by_id (info, is_valid_attr_id, valid);
++          generate = generate && !valid;
+         }
+     }
++
++#ifdef HAVE_DBUS1
++  /* Cache hits need neither content sniffing nor a D-Bus connection. Do not
++   * ask the thumbnailer to process directories or other non-regular files.
++   */
++  if (generate && stat_buf != NULL && S_ISREG (_g_stat_mode (stat_buf)))
++    {
++      char *source_basename = g_path_get_basename (path);
++      char *content_type;
++
++      content_type = get_content_type (source_basename, path, stat_buf,
++                                       FALSE, FALSE, G_FILE_QUERY_INFO_NONE, FALSE);
++      if (content_type != NULL &&
++          generate_thumbnail (uri, content_type, dirname != NULL ? dirname : "normal"))
++        {
++          /* The service saves the PNG in the shared XDG thumbnail cache.
++           * Re-query it without generating again, including on future opens.
++           */
++          _g_file_info_set_attribute_boolean_by_id (info, failed_attr_id, FALSE);
++          get_thumbnail_attributes (path, info, stat_buf, size, FALSE);
++        }
++      g_free (content_type);
++      g_free (source_basename);
++    }
++#endif /* HAVE_DBUS1 */
+ 
    g_free (basename);
    g_free (filename);
-   g_free (uri);
-@@ -1918,6 +2078,16 @@ _g_local_file_info_get (const char             *basename,
- 
-   info = g_file_info_new ();
- 
-+  /* Thumbnail generation requires a content-type. */
-+  if (_g_file_attribute_matcher_matches_id (attribute_matcher, G_FILE_ATTRIBUTE_ID_THUMBNAIL_PATH) && !_g_file_attribute_matcher_matches_id (attribute_matcher, G_FILE_ATTRIBUTE_ID_STANDARD_CONTENT_TYPE))
-+    {
-+      char *attributes = g_file_attribute_matcher_to_string (attribute_matcher);
-+      char *_attributes = g_strdup_printf ("%s,standard::content-type", attributes);
-+      attribute_matcher = g_file_attribute_matcher_new (_attributes);
-+      g_free (attributes);
-+      g_free (_attributes);
-+    }
-+
-   /* Make sure we don't set any unwanted attributes */
-   g_file_info_set_attribute_mask (info, attribute_matcher);
-   
-@@ -2056,7 +2226,9 @@ _g_local_file_info_get (const char             *basename,
-   query_icons = _g_file_attribute_matcher_matches_id (attribute_matcher,
-                                                       G_FILE_ATTRIBUTE_ID_STANDARD_ICON) ||
-                 _g_file_attribute_matcher_matches_id (attribute_matcher,
--                                                      G_FILE_ATTRIBUTE_ID_STANDARD_SYMBOLIC_ICON);
-+                                                      G_FILE_ATTRIBUTE_ID_STANDARD_SYMBOLIC_ICON) ||
-+                _g_file_attribute_matcher_matches_id (attribute_matcher,
-+                                                      G_FILE_ATTRIBUTE_ID_THUMBNAIL_PATH);
-   icon_content_type = NULL;
- 
-   if (query_full_content_type ||
-@@ -2180,7 +2352,7 @@ _g_local_file_info_get (const char             *basename,
+@@ -2180,7 +2376,9 @@
        _g_file_attribute_matcher_matches_id (attribute_matcher,
                                              G_FILE_ATTRIBUTE_ID_THUMBNAILING_FAILED))
      {
 -      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_AUTO);
-+      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_AUTO, TRUE);
++      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_AUTO,
++                                _g_file_attribute_matcher_matches_id (attribute_matcher,
++                                                                      G_FILE_ATTRIBUTE_ID_THUMBNAIL_PATH));
      }
  
    if (_g_file_attribute_matcher_matches_id (attribute_matcher,
-@@ -2190,7 +2362,7 @@ _g_local_file_info_get (const char             *basename,
+@@ -2190,7 +2388,9 @@
        _g_file_attribute_matcher_matches_id (attribute_matcher,
                                              G_FILE_ATTRIBUTE_ID_THUMBNAILING_FAILED_NORMAL))
      {
 -      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_NORMAL);
-+      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_NORMAL, TRUE);
++      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_NORMAL,
++                                _g_file_attribute_matcher_matches_id (attribute_matcher,
++                                                                      G_FILE_ATTRIBUTE_ID_THUMBNAIL_PATH_NORMAL));
      }
  
    if (_g_file_attribute_matcher_matches_id (attribute_matcher,
-@@ -2200,7 +2372,7 @@ _g_local_file_info_get (const char             *basename,
+@@ -2200,7 +2400,9 @@
        _g_file_attribute_matcher_matches_id (attribute_matcher,
                                              G_FILE_ATTRIBUTE_ID_THUMBNAILING_FAILED_LARGE))
      {
 -      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_LARGE);
-+      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_LARGE, TRUE);
++      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_LARGE,
++                                _g_file_attribute_matcher_matches_id (attribute_matcher,
++                                                                      G_FILE_ATTRIBUTE_ID_THUMBNAIL_PATH_LARGE));
      }
  
    if (_g_file_attribute_matcher_matches_id (attribute_matcher,
-@@ -2210,7 +2382,7 @@ _g_local_file_info_get (const char             *basename,
+@@ -2210,7 +2412,9 @@
        _g_file_attribute_matcher_matches_id (attribute_matcher,
                                              G_FILE_ATTRIBUTE_ID_THUMBNAILING_FAILED_XLARGE))
      {
 -      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_XLARGE);
-+      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_XLARGE, TRUE);
++      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_XLARGE,
++                                _g_file_attribute_matcher_matches_id (attribute_matcher,
++                                                                      G_FILE_ATTRIBUTE_ID_THUMBNAIL_PATH_XLARGE));
      }
  
    if (_g_file_attribute_matcher_matches_id (attribute_matcher,
-@@ -2220,7 +2392,7 @@ _g_local_file_info_get (const char             *basename,
+@@ -2220,7 +2424,9 @@
        _g_file_attribute_matcher_matches_id (attribute_matcher,
                                              G_FILE_ATTRIBUTE_ID_THUMBNAILING_FAILED_XXLARGE))
      {
 -      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_XXLARGE);
-+      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_XXLARGE, TRUE);
++      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_XXLARGE,
++                                _g_file_attribute_matcher_matches_id (attribute_matcher,
++                                                                      G_FILE_ATTRIBUTE_ID_THUMBNAIL_PATH_XXLARGE));
      }
  
    vfs = g_vfs_get_default ();
+diff --git a/gio/tests/thumbnail-verification.c b/gio/tests/thumbnail-verification.c
+--- a/gio/tests/thumbnail-verification.c
++++ b/gio/tests/thumbnail-verification.c
+@@ -121,6 +121,63 @@
+     }
+ }
+ 
++static void
++append_text_chunk (GByteArray  *png,
++                   const gchar *key,
++                   const gchar *value)
++{
++  guint32 length = GUINT32_TO_BE (strlen (key) + 1 + strlen (value));
++  guint32 crc = 0; /* The metadata verifier does not check CRCs. */
++
++  g_byte_array_append (png, (const guint8 *) &length, sizeof length);
++  g_byte_array_append (png, (const guint8 *) "tEXt", 4);
++  g_byte_array_append (png, (const guint8 *) key, strlen (key) + 1);
++  g_byte_array_append (png, (const guint8 *) value, strlen (value));
++  g_byte_array_append (png, (const guint8 *) &crc, sizeof crc);
++}
++
++static void
++test_fractional_mtime (void)
++{
++  const struct
++  {
++    const gchar *mtime;
++    const gchar *size;
++    guint64 expected_mtime;
++    gboolean valid;
++  } tests[] = {
++    { "1382429848", "42", 1382429848, TRUE },
++    { "1382429848.433045", "42", 1382429848, TRUE },
++    { "1382429848.000000", "42", 1382429848, TRUE },
++    { "0.123456", "42", 0, TRUE },
++    { "1382429849.433045", "42", 1382429848, FALSE },
++    { "1382429848.", "42", 1382429848, FALSE },
++    { ".433045", "42", 1382429848, FALSE },
++    { "1382429848.4bad", "42", 1382429848, FALSE },
++    { "1382429848.4.0", "42", 1382429848, FALSE },
++    { "1382429848.-4", "42", 1382429848, FALSE },
++    { "1382429848.4e0", "42", 1382429848, FALSE },
++    { "1382429848.433045", "42.0", 1382429848, FALSE },
++    { "1382429848.433045", "43", 1382429848, FALSE },
++  };
++  guint i;
++
++  for (i = 0; i < G_N_ELEMENTS (tests); i++)
++    {
++      ExpectedInfo expected = { "file:///tmp/source.png", tests[i].expected_mtime, 42 };
++      GByteArray *png = g_byte_array_new ();
++      gboolean valid;
++
++      g_byte_array_append (png, (const guint8 *) "\x89PNG\r\n\x1a\n", 8);
++      append_text_chunk (png, "Thumb::URI", expected.uri);
++      append_text_chunk (png, "Thumb::MTime", tests[i].mtime);
++      append_text_chunk (png, "Thumb::Size", tests[i].size);
++      valid = check_thumbnail_validity (&expected, (const gchar *) png->data, png->len);
++      g_assert_cmpint (valid, ==, tests[i].valid);
++      g_byte_array_unref (png);
++    }
++}
++
+ int
+ main (int   argc,
+       char *argv[])
+@@ -128,6 +185,7 @@
+   g_test_init (&argc, &argv, NULL);
+ 
+   g_test_add_func ("/png-thumbs/validity", test_validity);
++  g_test_add_func ("/png-thumbs/fractional-mtime", test_fractional_mtime);
+ 
+   return g_test_run ();
+ }
+diff --git a/gio/thumbnail-verify.c b/gio/thumbnail-verify.c
+--- a/gio/thumbnail-verify.c
++++ b/gio/thumbnail-verify.c
+@@ -99,6 +99,26 @@
+ 
+   else if (key_size == 12 && memcmp (key, "Thumb::MTime", 12) == 0)
+     {
++      const gchar *decimal = memchr (value, '.', value_size);
++
++      /* Tumbler also writes fractional seconds. Compare at the same
++       * whole-second resolution as standard thumbnails, but reject malformed
++       * suffixes rather than accepting an arbitrary numeric prefix.
++       */
++      if (decimal != NULL)
++        {
++          const gchar *p;
++
++          if (decimal == value || decimal + 1 == value + value_size)
++            return FALSE;
++
++          for (p = decimal + 1; p < value + value_size; p++)
++            if (!g_ascii_isdigit (*p))
++              return FALSE;
++
++          value_size = decimal - value;
++        }
++
+       if (!check_integer_match (expected_info->mtime, value, value_size))
+         return FALSE;
+ 
 -- 
 2.56.0
-
-
