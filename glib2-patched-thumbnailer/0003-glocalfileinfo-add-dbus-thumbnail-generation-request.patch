@@ -1,20 +1,62 @@
 From 26e26aa7db761e3b92177907da26e752a0b8a9cc Mon Sep 17 00:00:00 2001
 From: Dudemanguy <random342@airmail.cc>
 Date: Fri, 20 Sep 2024 12:50:10 -0500
-Subject: [PATCH 1/1] gio: generate thumbnails on cache misses and reuse cached results
+Subject: [PATCH 1/1] gio: limit thumbnail generation to explicit chooser requests
 
-Request thumbnails from the freedesktop D-Bus service only when a thumbnail
-path is requested and no valid cached result is available. Match the requested
-size, wait for the corresponding request handle, and bound the wait for a
-stalled service. Avoid forced content-type attributes and their leaked matcher.
-
-Accept the fractional Thumb::MTime values written by Tumbler while preserving
-whole-second cache validation and strict validation of malformed timestamps.
-Prefer a valid smaller thumbnail over an outdated larger one. Include verifier
-regression tests for fractional timestamps and invalid metadata.
+Keep ordinary attribute queries cache-only, including wildcard queries.
+Only an explicit filechooser::generate-thumbnail marker alongside the
+automatic thumbnail path can request generation. Skip local trash paths.
+Prefer valid cache entries and accept fractional Thumb::MTime values.
 
 Co-authored-by: ahoka <ahodesuka@users.noreply.github.com>
 ---
+diff --git a/gio/gfileinfo-priv.h b/gio/gfileinfo-priv.h
+--- a/gio/gfileinfo-priv.h
++++ b/gio/gfileinfo-priv.h
+@@ -123,6 +123,8 @@
+ #define G_FILE_ATTRIBUTE_ID_TRASH_ORIG_PATH (15728640 + 2)
+ #define G_FILE_ATTRIBUTE_ID_TRASH_DELETION_DATE (15728640 + 3)
+ 
++gboolean           _g_file_attribute_matcher_has_explicit       (GFileAttributeMatcher *matcher,
++                                                                 const char            *attribute);
+ gboolean           _g_file_attribute_matcher_matches_id         (GFileAttributeMatcher *matcher,
+                                                                  guint32                id);
+ 
+diff --git a/gio/gfileinfo.c b/gio/gfileinfo.c
+--- a/gio/gfileinfo.c
++++ b/gio/gfileinfo.c
+@@ -2933,6 +2933,31 @@
+          sub_matcher->mask == 0xffffffff;
+ }
+ 
++/* A wildcard requests metadata, never a side effect. Do not use the
++ * namespace enumeration API here: it mutates a potentially shared matcher.
++ */
++gboolean
++_g_file_attribute_matcher_has_explicit (GFileAttributeMatcher *matcher,
++                                        const char            *attribute)
++{
++  guint32 id;
++  guint i;
++
++  if (matcher == NULL || matcher->all || matcher->sub_matchers == NULL)
++    return FALSE;
++
++  id = lookup_attribute (attribute);
++  for (i = 0; i < matcher->sub_matchers->len; i++)
++    {
++      const SubMatcher *entry = &g_array_index (matcher->sub_matchers, SubMatcher, i);
++
++      if (entry->mask == G_MAXUINT32 && entry->id == id)
++        return TRUE;
++    }
++
++  return FALSE;
++}
++
+ static gboolean
+ matcher_matches_id (GFileAttributeMatcher *matcher,
+                     guint32                id)
 diff --git a/gio/glocalfileinfo.c b/gio/glocalfileinfo.c
 --- a/gio/glocalfileinfo.c
 +++ b/gio/glocalfileinfo.c
@@ -40,11 +82,36 @@ diff --git a/gio/glocalfileinfo.c b/gio/glocalfileinfo.c
  		  gboolean             is_symlink,
  		  gboolean             symlink_broken,
  		  GFileQueryInfoFlags  flags,
-@@ -1417,18 +1423,164 @@
+@@ -1417,18 +1423,191 @@
    g_return_val_if_reached (NULL);
  }
  
 +#ifdef HAVE_DBUS1
++/* Cover the XDG home trash and both forms of per-volume trash. */
++static gboolean
++thumbnail_path_in_trash (const char *path)
++{
++  const char *data = g_get_user_data_dir ();
++  const char *part;
++
++  if (g_str_has_prefix (path, data) && g_str_has_prefix (path + strlen (data), "/Trash/"))
++    return TRUE;
++
++  for (part = path; (part = strstr (part, "/.Trash")) != NULL; part += strlen ("/.Trash"))
++    {
++      const char *uid = part + strlen ("/.Trash");
++
++      if ((*uid != '/' && *uid != '-') || !g_ascii_isdigit (uid[1]))
++        continue;
++      uid++;
++      while (g_ascii_isdigit (*uid))
++        uid++;
++      if (*uid == '/')
++        return TRUE;
++    }
++  return FALSE;
++}
++
 +#define THUMBNAILER_TIMEOUT_MSEC 30000
 +
 +typedef struct
@@ -153,6 +220,8 @@ diff --git a/gio/glocalfileinfo.c b/gio/glocalfileinfo.c
 +  if (result == NULL)
 +    goto out;
 +
++  if (!g_variant_is_of_type (result, G_VARIANT_TYPE ("(u)")))
++    goto out;
 +  g_variant_get (result, "(u)", &state.handle);
 +
 +  /* A crashed or unresponsive thumbnailer must not occupy a GIO worker
@@ -206,7 +275,7 @@ diff --git a/gio/glocalfileinfo.c b/gio/glocalfileinfo.c
    guint32 failed_attr_id;
    guint32 is_valid_attr_id;
    guint32 path_attr_id;
-@@ -1479,14 +1631,17 @@
+@@ -1479,14 +1658,17 @@
                                     "thumbnails", dirname, basename,
                                     NULL);
  
@@ -226,7 +295,7 @@ diff --git a/gio/glocalfileinfo.c b/gio/glocalfileinfo.c
          {
            filename = g_build_filename (g_get_user_cache_dir (),
                                         "thumbnails",
-@@ -1494,17 +1649,31 @@
+@@ -1494,17 +1676,31 @@
                                         basename,
                                        NULL);
            if (g_file_test (filename, G_FILE_TEST_IS_REGULAR))
@@ -261,7 +330,7 @@ diff --git a/gio/glocalfileinfo.c b/gio/glocalfileinfo.c
      }
    else
      {
-@@ -1516,11 +1685,38 @@
+@@ -1516,11 +1712,39 @@
  
        if (g_file_test (filename, G_FILE_TEST_IS_REGULAR))
          {
@@ -279,7 +348,8 @@ diff --git a/gio/glocalfileinfo.c b/gio/glocalfileinfo.c
 +  /* Cache hits need neither content sniffing nor a D-Bus connection. Do not
 +   * ask the thumbnailer to process directories or other non-regular files.
 +   */
-+  if (generate && stat_buf != NULL && S_ISREG (_g_stat_mode (stat_buf)))
++  if (generate && stat_buf != NULL && S_ISREG (_g_stat_mode (stat_buf)) &&
++      !thumbnail_path_in_trash (path))
 +    {
 +      char *source_basename = g_path_get_basename (path);
 +      char *content_type;
@@ -302,58 +372,52 @@ diff --git a/gio/glocalfileinfo.c b/gio/glocalfileinfo.c
  
    g_free (basename);
    g_free (filename);
-@@ -2180,7 +2376,9 @@
+@@ -2180,7 +2404,11 @@
        _g_file_attribute_matcher_matches_id (attribute_matcher,
                                              G_FILE_ATTRIBUTE_ID_THUMBNAILING_FAILED))
      {
 -      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_AUTO);
 +      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_AUTO,
 +                                _g_file_attribute_matcher_matches_id (attribute_matcher,
-+                                                                      G_FILE_ATTRIBUTE_ID_THUMBNAIL_PATH));
++                                                                      G_FILE_ATTRIBUTE_ID_THUMBNAIL_PATH) &&
++                                _g_file_attribute_matcher_has_explicit (attribute_matcher,
++                                                                        "filechooser::generate-thumbnail"));
      }
  
    if (_g_file_attribute_matcher_matches_id (attribute_matcher,
-@@ -2190,7 +2388,9 @@
+@@ -2190,7 +2418,7 @@
        _g_file_attribute_matcher_matches_id (attribute_matcher,
                                              G_FILE_ATTRIBUTE_ID_THUMBNAILING_FAILED_NORMAL))
      {
 -      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_NORMAL);
-+      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_NORMAL,
-+                                _g_file_attribute_matcher_matches_id (attribute_matcher,
-+                                                                      G_FILE_ATTRIBUTE_ID_THUMBNAIL_PATH_NORMAL));
++      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_NORMAL, FALSE);
      }
  
    if (_g_file_attribute_matcher_matches_id (attribute_matcher,
-@@ -2200,7 +2400,9 @@
+@@ -2200,7 +2428,7 @@
        _g_file_attribute_matcher_matches_id (attribute_matcher,
                                              G_FILE_ATTRIBUTE_ID_THUMBNAILING_FAILED_LARGE))
      {
 -      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_LARGE);
-+      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_LARGE,
-+                                _g_file_attribute_matcher_matches_id (attribute_matcher,
-+                                                                      G_FILE_ATTRIBUTE_ID_THUMBNAIL_PATH_LARGE));
++      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_LARGE, FALSE);
      }
  
    if (_g_file_attribute_matcher_matches_id (attribute_matcher,
-@@ -2210,7 +2412,9 @@
+@@ -2210,7 +2438,7 @@
        _g_file_attribute_matcher_matches_id (attribute_matcher,
                                              G_FILE_ATTRIBUTE_ID_THUMBNAILING_FAILED_XLARGE))
      {
 -      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_XLARGE);
-+      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_XLARGE,
-+                                _g_file_attribute_matcher_matches_id (attribute_matcher,
-+                                                                      G_FILE_ATTRIBUTE_ID_THUMBNAIL_PATH_XLARGE));
++      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_XLARGE, FALSE);
      }
  
    if (_g_file_attribute_matcher_matches_id (attribute_matcher,
-@@ -2220,7 +2424,9 @@
+@@ -2220,7 +2448,7 @@
        _g_file_attribute_matcher_matches_id (attribute_matcher,
                                              G_FILE_ATTRIBUTE_ID_THUMBNAILING_FAILED_XXLARGE))
      {
 -      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_XXLARGE);
-+      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_XXLARGE,
-+                                _g_file_attribute_matcher_matches_id (attribute_matcher,
-+                                                                      G_FILE_ATTRIBUTE_ID_THUMBNAIL_PATH_XXLARGE));
++      get_thumbnail_attributes (path, info, stat_ok ? &statbuf : NULL, THUMBNAIL_SIZE_XXLARGE, FALSE);
      }
  
    vfs = g_vfs_get_default ();

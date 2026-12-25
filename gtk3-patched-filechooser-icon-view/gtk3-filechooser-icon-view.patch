@@ -272,7 +272,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
          G_TYPE_STRING,            /* MODEL_COL_SIZE_TEXT */     \
          G_TYPE_STRING,            /* MODEL_COL_DATE_TEXT */     \
          G_TYPE_STRING,            /* MODEL_COL_TIME_TEXT */     \
-@@ -450,7 +487,17 @@
+@@ -450,7 +487,24 @@
  #define DEFAULT_RECENT_FILES_LIMIT 50
  
  /* Icon size for if we can't get it from the theme */
@@ -288,10 +288,17 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
 +#define ICON_VIEW_QUERY_BOUND     "filechooser::icon-query-bound"
 +#define ICON_VIEW_MAX_SIZE        256
 +
++/* Only visible local entries may request generation. Remote backends
++ * (including trash:///) get a normal cache lookup, without the marker. */
++#define ICON_ATTRIBUTES G_FILE_ATTRIBUTE_THUMBNAIL_PATH "," \
++                        G_FILE_ATTRIBUTE_THUMBNAILING_FAILED "," \
++                        G_FILE_ATTRIBUTE_STANDARD_ICON
++#define LOCAL_ICON_ATTRIBUTES ICON_ATTRIBUTES ",filechooser::generate-thumbnail"
++
  
  #define PREVIEW_HBOX_SPACING 12
  #define NUM_LINES 45
-@@ -571,7 +618,7 @@
+@@ -571,7 +625,7 @@
                                      gboolean               path_currently_selected,
                                      gpointer               data);
  
@@ -300,7 +307,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
                                          GtkFileChooserWidget  *impl);
  static void list_row_activated         (GtkTreeView           *tree_view,
                                          GtkTreePath           *path,
-@@ -579,6 +626,13 @@
+@@ -579,6 +633,13 @@
                                          GtkFileChooserWidget  *impl);
  static void list_cursor_changed        (GtkTreeView           *treeview,
                                          GtkFileChooserWidget  *impl);
@@ -314,7 +321,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
  static void path_bar_clicked (GtkPathBar            *path_bar,
                                GFile                 *file,
-@@ -590,6 +644,13 @@
+@@ -590,6 +651,13 @@
  
  static void load_remove_timer (GtkFileChooserWidget *impl, LoadState new_load_state);
  static void browse_files_center_selected_row (GtkFileChooserWidget *impl);
@@ -328,7 +335,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
  static void location_switch_to_path_bar (GtkFileChooserWidget *impl);
  
-@@ -619,6 +680,26 @@
+@@ -619,6 +687,26 @@
  static gboolean recent_should_respond        (GtkFileChooserWidget *impl);
  static void     set_file_system_backend      (GtkFileChooserWidget *impl);
  static void     unset_file_system_backend    (GtkFileChooserWidget *impl);
@@ -355,7 +362,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
  static void     clear_model_cache            (GtkFileChooserWidget *impl,
                                                gint                  column);
-@@ -957,7 +1038,7 @@
+@@ -957,7 +1045,7 @@
          }
      }
  
@@ -364,7 +371,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
      gtk_widget_show (priv->preview_box);
    else
      gtk_widget_hide (priv->preview_box);
-@@ -1225,19 +1306,16 @@
+@@ -1225,19 +1313,16 @@
                   gboolean              *all_files,
                   gboolean              *all_folders)
  {
@@ -387,7 +394,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    g_assert (closure.num_selected == 0 || !(closure.all_files && closure.all_folders));
  
-@@ -1365,7 +1443,7 @@
+@@ -1365,7 +1450,7 @@
        return TRUE;
      }
  
@@ -396,7 +403,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
      {
        if (gtk_widget_child_focus (priv->places_sidebar, GTK_DIR_LEFT))
          return TRUE;
-@@ -1468,12 +1546,8 @@
+@@ -1468,12 +1553,8 @@
                       gpointer       data)
  {
    GtkFileChooserWidget *impl = data;
@@ -411,7 +418,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
                                         add_bookmark_foreach_cb,
                                         impl);
  }
-@@ -1846,6 +1920,86 @@
+@@ -1846,6 +1927,86 @@
  }
  G_GNUC_END_IGNORE_DEPRECATIONS
  
@@ -498,45 +505,79 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  /* callback used when the "Show Hidden Files" menu item is toggled */
  static void
  change_show_hidden_state (GSimpleAction *action,
-@@ -2173,6 +2327,7 @@
+@@ -2173,6 +2334,7 @@
    gboolean all_files;
    gboolean all_folders;
    gboolean active;
-+  gboolean always_active;
++  gboolean can_sort;
    GActionGroup *actions;
    GAction *action, *action2;
  
-@@ -2181,6 +2336,7 @@
+@@ -2181,6 +2343,8 @@
    selection_check (impl, &num_selected, &all_files, &all_folders);
  
    active = (num_selected != 0);
-+  always_active = (num_selected >= 0);
++  can_sort = priv->browse_files_model != NULL &&
++                  priv->current_model == GTK_TREE_MODEL (priv->browse_files_model);
  
    action = g_action_map_lookup_action (G_ACTION_MAP (actions), "copy-location");
    g_simple_action_set_enabled (G_SIMPLE_ACTION (action), active);
-@@ -2193,6 +2349,21 @@
- 
+@@ -2194,6 +2358,21 @@
    action = g_action_map_lookup_action (G_ACTION_MAP (actions), "open");
    g_simple_action_set_enabled (G_SIMPLE_ACTION (action), (num_selected == 1) && all_folders);
-+
+ 
 +  action = g_action_map_lookup_action (G_ACTION_MAP (actions), "sort-by-name");
-+  g_simple_action_set_enabled (G_SIMPLE_ACTION (action), always_active);
++  g_simple_action_set_enabled (G_SIMPLE_ACTION (action), can_sort);
 +
 +  action = g_action_map_lookup_action (G_ACTION_MAP (actions), "sort-by-size");
-+  g_simple_action_set_enabled (G_SIMPLE_ACTION (action), always_active);
++  g_simple_action_set_enabled (G_SIMPLE_ACTION (action), can_sort);
 +
 +  action = g_action_map_lookup_action (G_ACTION_MAP (actions), "sort-by-time");
-+  g_simple_action_set_enabled (G_SIMPLE_ACTION (action), always_active);
++  g_simple_action_set_enabled (G_SIMPLE_ACTION (action), can_sort);
 +
 +  action = g_action_map_lookup_action (G_ACTION_MAP (actions), "ascending");
-+  g_simple_action_set_enabled (G_SIMPLE_ACTION (action), always_active);
++  g_simple_action_set_enabled (G_SIMPLE_ACTION (action), can_sort);
 +
 +  action = g_action_map_lookup_action (G_ACTION_MAP (actions), "descending");
-+  g_simple_action_set_enabled (G_SIMPLE_ACTION (action), always_active);
- 
++  g_simple_action_set_enabled (G_SIMPLE_ACTION (action), can_sort);
++
    action = g_action_map_lookup_action (G_ACTION_MAP (actions), "rename");
    if (num_selected == 1)
-@@ -2259,6 +2430,11 @@
+     {
+@@ -2201,10 +2380,10 @@
+       GFileInfo *info;
+ 
+       infos = get_selected_infos (impl);
+-      info = G_FILE_INFO (infos->data);
++      info = infos != NULL ? infos->data : NULL;
+ 
+       g_simple_action_set_enabled (G_SIMPLE_ACTION (action),
+-                                   g_file_info_get_attribute_boolean (info, G_FILE_ATTRIBUTE_ACCESS_CAN_RENAME));
++                                   info != NULL && g_file_info_get_attribute_boolean (info, G_FILE_ATTRIBUTE_ACCESS_CAN_RENAME));
+ 
+       g_slist_free_full (infos, g_object_unref);
+     }
+@@ -2220,15 +2399,15 @@
+       GFileInfo *info;
+ 
+       infos = get_selected_infos (impl);
+-      info = G_FILE_INFO (infos->data);
+-
+-      if (g_file_info_get_attribute_boolean (info, G_FILE_ATTRIBUTE_ACCESS_CAN_TRASH))
++      info = infos != NULL ? infos->data : NULL;
++
++      if (info != NULL && g_file_info_get_attribute_boolean (info, G_FILE_ATTRIBUTE_ACCESS_CAN_TRASH))
+         {
+           g_simple_action_set_enabled (G_SIMPLE_ACTION (action2), TRUE);
+           gtk_widget_set_visible (priv->delete_file_item, FALSE);
+           gtk_widget_set_visible (priv->trash_file_item, TRUE);
+         }
+-      else if (g_file_info_get_attribute_boolean (info, G_FILE_ATTRIBUTE_ACCESS_CAN_DELETE))
++      else if (info != NULL && g_file_info_get_attribute_boolean (info, G_FILE_ATTRIBUTE_ACCESS_CAN_DELETE))
+         {
+           g_simple_action_set_enabled (G_SIMPLE_ACTION (action), TRUE);
+           gtk_widget_set_visible (priv->delete_file_item, TRUE);
+@@ -2259,6 +2438,11 @@
    { "rename", rename_file_cb, NULL, NULL, NULL },
    { "delete", delete_file_cb, NULL, NULL, NULL },
    { "trash", trash_file_cb, NULL, NULL, NULL },
@@ -548,7 +589,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    { "toggle-show-hidden", NULL, NULL, "false", change_show_hidden_state },
    { "toggle-show-size", NULL, NULL, "false", change_show_size_state },
    { "toggle-show-type", NULL, NULL, "false", change_show_type_state },
-@@ -2284,15 +2460,9 @@
+@@ -2284,15 +2468,9 @@
  {
    GtkWidget *separator;
  
@@ -567,7 +608,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    return separator;
  }
-@@ -2305,12 +2475,13 @@
+@@ -2305,12 +2483,13 @@
  {
    GtkWidget *item;
  
@@ -587,7 +628,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    return item;
  }
-@@ -2324,11 +2495,9 @@
+@@ -2324,11 +2503,9 @@
    if (priv->browse_files_popover)
      return;
  
@@ -602,7 +643,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    priv->visit_file_item = add_button (box, _("_Visit File"), "item.visit");
    priv->open_folder_item = add_button (box, _("_Open With File Manager"), "item.open");
-@@ -2340,11 +2509,29 @@
+@@ -2340,11 +2517,29 @@
  
    append_separator (box);
  
@@ -637,7 +678,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  }
  
  /* Updates the popover for the file list, creating it if necessary */
-@@ -2396,39 +2583,11 @@
+@@ -2396,39 +2591,11 @@
                          gdouble               y)
  {
    GtkFileChooserWidgetPrivate *priv = impl->priv;
@@ -679,7 +720,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  }
  
  /* Callback used for the GtkWidget::popup-menu signal of the file list */
-@@ -2465,7 +2624,7 @@
+@@ -2465,7 +2632,7 @@
      return FALSE;
  
    in_press = TRUE;
@@ -688,7 +729,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    in_press = FALSE;
  
    file_list_show_popover (impl, event->x, event->y);
-@@ -2496,13 +2655,16 @@
+@@ -2496,13 +2663,16 @@
  {
    GtkFileChooserWidgetPrivate *priv = impl->priv;
  
@@ -712,7 +753,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  }
  
  static gboolean
-@@ -2525,11 +2687,22 @@
+@@ -2525,11 +2695,22 @@
      return FALSE;
  
  
@@ -740,7 +781,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    gtk_tree_model_get (model, &iter,
                        MODEL_COL_FILE, &file,
-@@ -2543,10 +2716,18 @@
+@@ -2543,10 +2724,18 @@
  
    filename = g_file_get_path (file);
    gtk_tooltip_set_text (tooltip, filename);
@@ -763,7 +804,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    g_free (filename);
    g_object_unref (file);
    gtk_tree_path_free (path);
-@@ -2562,8 +2743,8 @@
+@@ -2562,8 +2751,8 @@
  
    gtk_cell_renderer_get_padding (priv->list_pixbuf_renderer, &xpad, &ypad);
    gtk_cell_renderer_set_fixed_size (priv->list_pixbuf_renderer,
@@ -774,7 +815,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  }
  
  static gboolean
-@@ -2847,7 +3028,7 @@
+@@ -2847,7 +3036,7 @@
            location_switch_to_path_bar (impl);
  
            if (switch_to_file_list)
@@ -783,7 +824,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
            break;
  
-@@ -2916,6 +3097,163 @@
+@@ -2916,6 +3105,163 @@
            gtk_widget_grab_focus (priv->location_entry);
          }
      }
@@ -947,7 +988,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  }
  
  static void
-@@ -3026,18 +3364,11 @@
+@@ -3026,18 +3372,11 @@
                       gboolean               property_notify)
  {
    GtkFileChooserWidgetPrivate *priv = impl->priv;
@@ -967,7 +1008,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    priv->select_multiple = select_multiple;
    g_object_notify (G_OBJECT (impl), "select-multiple");
-@@ -3164,6 +3495,7 @@
+@@ -3164,6 +3503,7 @@
    gtk_stack_set_visible_child_name (GTK_STACK (priv->browse_header_stack), "location");
    gtk_revealer_set_reveal_child (GTK_REVEALER (priv->browse_header_revealer), TRUE);
    location_bar_update (impl);
@@ -975,7 +1016,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    gtk_widget_set_sensitive (priv->filter_combo, TRUE);
    location_mode_set (impl, LOCATION_MODE_FILENAME_ENTRY);
  }
-@@ -3193,7 +3525,7 @@
+@@ -3193,7 +3533,7 @@
    visible_widget = gtk_stack_get_visible_child (GTK_STACK (priv->browse_files_stack));
  
    if (visible_widget != priv->places_view &&
@@ -984,7 +1025,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
      {
        gtk_stack_set_visible_child_name (GTK_STACK (priv->browse_files_stack), "list");
      }
-@@ -3318,6 +3650,12 @@
+@@ -3318,6 +3658,12 @@
        location_mode_set (impl, priv->location_mode);
      }
  
@@ -997,7 +1038,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    if (priv->location_entry)
      _gtk_file_chooser_entry_set_action (GTK_FILE_CHOOSER_ENTRY (priv->location_entry), priv->action);
  
-@@ -3326,7 +3664,7 @@
+@@ -3326,7 +3672,7 @@
    /* This *is* needed; we need to redraw the file list because the "sensitivity"
     * of files may change depending whether we are in a file or folder-only mode.
     */
@@ -1006,7 +1047,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    emit_default_size_changed (impl);
  }
-@@ -3650,6 +3988,7 @@
+@@ -3650,6 +3996,7 @@
    GtkFileChooserWidget *impl = (GtkFileChooserWidget *) object;
    GtkFileChooserWidgetPrivate *priv = impl->priv;
  
@@ -1014,7 +1055,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    cancel_all_operations (impl);
  
    if (priv->rename_file_popover)
-@@ -3756,15 +4095,23 @@
+@@ -3756,15 +4103,23 @@
    profile_start ("start", NULL);
  
    if (gtk_icon_size_lookup (GTK_ICON_SIZE_MENU, &width, &height))
@@ -1043,7 +1084,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    profile_end ("end", NULL);
  }
-@@ -3864,7 +4211,7 @@
+@@ -3864,7 +4219,7 @@
    GtkFileChooserWidgetPrivate *priv = impl->priv;
    GtkTreeSortable *sortable;
  
@@ -1052,7 +1093,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    /* can happen when we're still populating the model */
    if (sortable == NULL)
-@@ -3879,6 +4226,7 @@
+@@ -3879,6 +4234,7 @@
  settings_load (GtkFileChooserWidget *impl)
  {
    GtkFileChooserWidgetPrivate *priv = impl->priv;
@@ -1060,7 +1101,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    gboolean show_hidden;
    gboolean show_size_column;
    gboolean show_type_column;
-@@ -3886,6 +4234,7 @@
+@@ -3886,6 +4242,7 @@
    DateFormat date_format;
    TypeFormat type_format;
    gint sort_column;
@@ -1068,7 +1109,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    GtkSortType sort_order;
    StartupMode startup_mode;
    gint sidebar_width;
-@@ -3893,6 +4242,8 @@
+@@ -3893,6 +4250,8 @@
  
    settings = _gtk_file_chooser_get_settings_for_widget (GTK_WIDGET (impl));
  
@@ -1077,7 +1118,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    show_hidden = g_settings_get_boolean (settings, SETTINGS_KEY_SHOW_HIDDEN);
    show_size_column = g_settings_get_boolean (settings, SETTINGS_KEY_SHOW_SIZE_COLUMN);
    show_type_column = g_settings_get_boolean (settings, SETTINGS_KEY_SHOW_TYPE_COLUMN);
-@@ -3904,12 +4255,25 @@
+@@ -3904,12 +4263,25 @@
    date_format = g_settings_get_enum (settings, SETTINGS_KEY_DATE_FORMAT);
    type_format = g_settings_get_enum (settings, SETTINGS_KEY_TYPE_FORMAT);
  
@@ -1106,7 +1147,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    priv->sort_column = sort_column;
    priv->sort_order = sort_order;
-@@ -3938,6 +4302,7 @@
+@@ -3938,6 +4310,7 @@
    /* All the other state */
  
    g_settings_set_enum (settings, SETTINGS_KEY_LOCATION_MODE, priv->location_mode);
@@ -1114,7 +1155,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    g_settings_set_boolean (settings, SETTINGS_KEY_SHOW_HIDDEN,
                            gtk_file_chooser_get_show_hidden (GTK_FILE_CHOOSER (impl)));
    g_settings_set_boolean (settings, SETTINGS_KEY_SHOW_SIZE_COLUMN, priv->show_size_column);
-@@ -4449,10 +4814,14 @@
+@@ -4449,10 +4822,14 @@
    g_assert (priv->browse_files_model != NULL);
  
    profile_msg ("    gtk_tree_view_set_model start", NULL);
@@ -1133,7 +1174,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    set_sort_column (impl);
    profile_msg ("    gtk_tree_view_set_model end", NULL);
    priv->list_sort_ascending = TRUE;
-@@ -4532,7 +4901,7 @@
+@@ -4532,7 +4909,7 @@
    GtkTreeIter dummy_iter;
    GtkTreeModel *tree_model;
  
@@ -1142,7 +1183,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    if (!tree_model)
      return;
-@@ -4551,8 +4920,7 @@
+@@ -4551,8 +4928,7 @@
         */
        priv->auto_selecting_first_row = TRUE;
  
@@ -1152,7 +1193,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
        priv->auto_selecting_first_row = FALSE;
      }
    gtk_tree_path_free (path);
-@@ -4578,7 +4946,13 @@
+@@ -4578,7 +4954,13 @@
    if (closure->already_centered)
      return;
  
@@ -1167,7 +1208,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    closure->already_centered = TRUE;
  }
  
-@@ -4586,15 +4960,11 @@
+@@ -4586,15 +4968,11 @@
  static void
  browse_files_center_selected_row (GtkFileChooserWidget *impl)
  {
@@ -1184,7 +1225,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  }
  
  static gboolean
-@@ -4602,7 +4972,6 @@
+@@ -4602,7 +4980,6 @@
                         GSList               *files)
  {
    GtkFileChooserWidgetPrivate *priv = impl->priv;
@@ -1192,7 +1233,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    GtkFileSystemModel *fsmodel;
    gboolean enabled_hidden, removed_filters;
    gboolean selected_a_file;
-@@ -4611,8 +4980,7 @@
+@@ -4611,8 +4988,7 @@
    g_assert (priv->load_state == LOAD_FINISHED);
    g_assert (priv->browse_files_model != NULL);
  
@@ -1202,7 +1243,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    g_assert (fsmodel == priv->browse_files_model);
  
-@@ -4669,11 +5037,10 @@
+@@ -4669,11 +5045,10 @@
          {
            GtkTreePath *path;
  
@@ -1216,7 +1257,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
            gtk_tree_path_free (path);
  
            selected_a_file = TRUE;
-@@ -4824,12 +5191,15 @@
+@@ -4824,12 +5199,15 @@
  {
    GtkFileChooserWidgetPrivate *priv = impl->priv;
  
@@ -1233,10 +1274,53 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  }
  
  static char *
-@@ -4975,6 +5345,183 @@
-   g_object_unref (info);
-   g_object_unref (queried);
+@@ -4943,26 +5321,22 @@
+                                  GAsyncResult *res,
+                                  gpointer      data)
+ {
+-  GtkFileSystemModel *model = data; /* might be unreffed if operation was cancelled */
++  GWeakRef *ref = data;
++  GtkFileSystemModel *model;
+   GFile *file = G_FILE (object);
+   GFileInfo *queried, *info;
+   GtkTreeIter iter;
  
+   queried = g_file_query_info_finish (file, res, NULL);
+-  if (queried == NULL)
+-    return;
+-
+   gdk_threads_enter ();
+-
+-  /* now we know model is valid */
+-
+-  /* file was deleted */
+-  if (!_gtk_file_system_model_get_iter_for_file (model, &iter, file))
+-    {
+-      g_object_unref (queried);
+-      gdk_threads_leave ();
+-      return;
+-    }
++  model = g_weak_ref_get (ref);
++  g_weak_ref_clear (ref);
++  g_free (ref);
++
++  if (queried == NULL || model == NULL ||
++      g_cancellable_is_cancelled (_gtk_file_system_model_get_cancellable (model)) ||
++      !_gtk_file_system_model_get_iter_for_file (model, &iter, file))
++    goto out;
+ 
+   info = g_file_info_dup (_gtk_file_system_model_get_info (model, &iter));
+ 
+@@ -4973,8 +5347,190 @@
+   _gtk_file_system_model_update_file (model, file, info);
+ 
+   g_object_unref (info);
+-  g_object_unref (queried);
+-
++out:
++  g_clear_object (&queried);
++  g_clear_object (&model);
++
 +  gdk_threads_leave ();
 +}
 +
@@ -1303,8 +1387,11 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
 +              g_object_unref (pixbuf);
 +              pixbuf = scaled;
 +            }
-+          g_file_info_set_attribute_object (info, ICON_VIEW_THUMBNAIL, G_OBJECT (pixbuf));
-+          g_object_unref (pixbuf);
++          if (pixbuf != NULL)
++            {
++              g_file_info_set_attribute_object (info, ICON_VIEW_THUMBNAIL, G_OBJECT (pixbuf));
++              g_object_unref (pixbuf);
++            }
 +        }
 +    }
 +  g_task_return_pointer (task, info, g_object_unref);
@@ -1417,7 +1504,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    gdk_threads_leave ();
  }
  
-@@ -5068,6 +5615,39 @@
+@@ -5068,6 +5624,39 @@
  
  end:
    return g_strdup ("");
@@ -1457,7 +1544,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  }
  
  static gboolean
-@@ -5129,12 +5709,15 @@
+@@ -5129,12 +5718,15 @@
        else
          g_value_set_boolean (value, TRUE);
        break;
@@ -1475,7 +1562,28 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
              }
            else
              {
-@@ -5187,6 +5770,108 @@
+@@ -5171,22 +5763,141 @@
+                 visible = TRUE;
+               if (visible)
+                 {
++                  GWeakRef *ref = g_new (GWeakRef, 1);
++
++                  g_weak_ref_init (ref, model);
+                   g_file_info_set_attribute_boolean (info, "filechooser::queried", TRUE);
+                   g_file_query_info_async (file,
+-                                           G_FILE_ATTRIBUTE_THUMBNAIL_PATH ","
+-                                           G_FILE_ATTRIBUTE_THUMBNAILING_FAILED ","
+-                                           G_FILE_ATTRIBUTE_STANDARD_ICON,
++                                           g_file_is_native (file) ? LOCAL_ICON_ATTRIBUTES : ICON_ATTRIBUTES,
+                                            G_FILE_QUERY_INFO_NONE,
+                                            G_PRIORITY_DEFAULT,
+                                            _gtk_file_system_model_get_cancellable (model),
+                                            file_system_model_got_thumbnail,
+-                                           model);
++                                           ref);
+                 }
+               return FALSE;
+             }
          }
        else
          g_value_set_boxed (value, NULL);
@@ -1521,10 +1629,24 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
 +
 +                  g_file_info_remove_attribute (icon_info, G_FILE_ATTRIBUTE_THUMBNAIL_PATH);
 +                  surface = _gtk_file_info_render_icon (icon_info, GTK_WIDGET (impl), priv->icon_view_icon_size);
-+                  g_value_take_object (value, gdk_pixbuf_get_from_surface (surface, 0, 0,
-+                                              cairo_image_surface_get_width (surface),
-+                                              cairo_image_surface_get_height (surface)));
-+                  cairo_surface_destroy (surface);
++                  /* Icon lookup/loading can fail, including for the generic
++                   * fallback. NULL and error surfaces must leave an empty
++                   * image cell rather than crashing the entire picker.
++                   */
++                  if (surface != NULL)
++                    {
++                      if (cairo_surface_status (surface) == CAIRO_STATUS_SUCCESS &&
++                          cairo_surface_get_type (surface) == CAIRO_SURFACE_TYPE_IMAGE)
++                        {
++                          gint width = cairo_image_surface_get_width (surface);
++                          gint height = cairo_image_surface_get_height (surface);
++
++                          if (width > 0 && height > 0)
++                            g_value_take_object (value, gdk_pixbuf_get_from_surface (surface, 0, 0,
++                                                                                   width, height));
++                        }
++                      cairo_surface_destroy (surface);
++                    }
 +                  g_object_unref (icon_info);
 +                }
 +              return TRUE;
@@ -1543,7 +1665,11 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
 +              if (!get_visible_range (&start, &end, impl))
 +                return FALSE;
 +              if (!_gtk_file_system_model_get_iter_for_file (model, &iter, file))
-+                return FALSE;
++                {
++                  gtk_tree_path_free (start);
++                  gtk_tree_path_free (end);
++                  return FALSE;
++                }
 +              path = gtk_tree_model_get_path (tree_model, &iter);
 +              visible = gtk_tree_path_compare (start, path) <= 0 && gtk_tree_path_compare (path, end) <= 0;
 +              gtk_tree_path_free (path);
@@ -1570,9 +1696,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
 +                icon_view_queue_decode (task);
 +              else
 +                g_file_query_info_async (file,
-+                                         G_FILE_ATTRIBUTE_THUMBNAIL_PATH ","
-+                                         G_FILE_ATTRIBUTE_THUMBNAILING_FAILED ","
-+                                         G_FILE_ATTRIBUTE_STANDARD_ICON,
++                                         g_file_is_native (file) ? LOCAL_ICON_ATTRIBUTES : ICON_ATTRIBUTES,
 +                                         G_FILE_QUERY_INFO_NONE, G_PRIORITY_DEFAULT,
 +                                         _gtk_file_system_model_get_cancellable (model),
 +                                         icon_view_metadata_ready, task);
@@ -1584,7 +1708,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
        break;
      case MODEL_COL_SIZE:
        g_value_set_int64 (value, info ? g_file_info_get_size (info) : 0);
-@@ -5380,7 +6065,6 @@
+@@ -5380,7 +6091,6 @@
  update_chooser_entry (GtkFileChooserWidget *impl)
  {
    GtkFileChooserWidgetPrivate *priv = impl->priv;
@@ -1592,7 +1716,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    struct update_chooser_entry_selected_foreach_closure closure;
  
    /* no need to update the file chooser's entry if there's no entry */
-@@ -5397,9 +6081,8 @@
+@@ -5397,9 +6107,8 @@
  
    g_assert (priv->location_entry != NULL);
  
@@ -1603,7 +1727,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    if (closure.num_selected == 0)
      {
-@@ -5896,19 +6579,15 @@
+@@ -5896,19 +6605,15 @@
  {
    GtkFileChooserWidget *impl = GTK_FILE_CHOOSER_WIDGET (chooser);
    GtkFileChooserWidgetPrivate *priv = impl->priv;
@@ -1626,7 +1750,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  }
  
  static gboolean
-@@ -5919,11 +6598,8 @@
+@@ -5919,11 +6624,8 @@
  {
    GtkFileChooserWidget *impl = GTK_FILE_CHOOSER_WIDGET (data);
    GtkFileChooserWidgetPrivate *priv = impl->priv;
@@ -1638,7 +1762,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    gtk_tree_model_get (model, iter,
                        MODEL_COL_IS_FOLDER, &is_folder,
-@@ -5933,9 +6609,9 @@
+@@ -5933,9 +6635,9 @@
    if (is_sensitive &&
        ((is_folder && priv->action == GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER) ||
         (!is_folder && priv->action == GTK_FILE_CHOOSER_ACTION_OPEN)))
@@ -1650,7 +1774,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    return FALSE;
  }
-@@ -5951,8 +6627,15 @@
+@@ -5951,8 +6653,15 @@
      {
        GtkTreeSelection *selection;
  
@@ -1668,7 +1792,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
        return;
      }
  
-@@ -5965,10 +6648,7 @@
+@@ -5965,10 +6674,7 @@
  gtk_file_chooser_widget_unselect_all (GtkFileChooser *chooser)
  {
    GtkFileChooserWidget *impl = GTK_FILE_CHOOSER_WIDGET (chooser);
@@ -1680,7 +1804,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    pending_select_files_free (impl);
  }
  
-@@ -6124,15 +6804,13 @@
+@@ -6124,15 +6830,13 @@
      current_focus = NULL;
  
    file_list_seen = FALSE;
@@ -1700,7 +1824,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
        /* If there is no selection in the file list, we probably have this situation:
         *
-@@ -6166,7 +6844,7 @@
+@@ -6166,7 +6870,7 @@
        else
          return NULL;
      }
@@ -1709,7 +1833,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
      goto file_list;
    else if (priv->location_entry && priv->toplevel_last_focus_widget == priv->location_entry)
      goto file_entry;
-@@ -6444,8 +7122,6 @@
+@@ -6444,8 +7148,6 @@
  static void
  switch_to_selected_folder (GtkFileChooserWidget *impl)
  {
@@ -1718,7 +1842,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    struct switch_folder_closure closure;
  
    /* We do this with foreach() rather than get_selected() as we may be in
-@@ -6456,8 +7132,7 @@
+@@ -6456,8 +7158,7 @@
    closure.file = NULL;
    closure.num_selected = 0;
  
@@ -1728,7 +1852,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    g_assert (closure.file && closure.num_selected == 1);
  
-@@ -6475,19 +7150,33 @@
+@@ -6475,19 +7176,37 @@
    GtkTreeSelection *selection;
    GtkTreeIter iter;
    GFileInfo *info;
@@ -1745,6 +1869,10 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
 -  *had_selection = TRUE;
 -
 -  info = _gtk_file_system_model_get_info (GTK_FILE_SYSTEM_MODEL (model), &iter);
++
++  *had_selection = FALSE;
++  if (priv->current_model == NULL)
++    return NULL;
 +
 +  if (priv->view_mode == VIEW_MODE_LIST)
 +    {
@@ -1773,7 +1901,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    return info;
  }
  
-@@ -6984,7 +7673,7 @@
+@@ -6984,7 +7703,7 @@
  
    current_focus = gtk_window_get_focus (GTK_WINDOW (toplevel));
  
@@ -1782,7 +1910,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
      {
        /* The following array encodes what we do based on the priv->action and the
         * number of files selected.
-@@ -7231,9 +7920,9 @@
+@@ -7231,9 +7950,9 @@
      {
        if (priv->location_mode == LOCATION_MODE_PATH_BAR
            || priv->operation_mode == OPERATION_MODE_RECENT)
@@ -1794,7 +1922,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
      }
    else if (priv->action == GTK_FILE_CHOOSER_ACTION_SAVE ||
             priv->action == GTK_FILE_CHOOSER_ACTION_CREATE_FOLDER)
-@@ -7246,6 +7935,7 @@
+@@ -7246,6 +7965,7 @@
  
    g_assert (widget != NULL);
    gtk_widget_grab_focus (widget);
@@ -1802,7 +1930,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  }
  
  static void
-@@ -7269,45 +7959,23 @@
+@@ -7269,14 +7989,10 @@
  static GSList *
  get_selected_files (GtkFileChooserWidget *impl)
  {
@@ -1818,21 +1946,13 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    result = g_slist_reverse (result);
  
    return result;
--}
--
--static void
--selected_foreach_get_info_cb (GtkTreeModel *model,
--                              GtkTreePath  *path,
--                              GtkTreeIter  *iter,
--                              gpointer      data)
--{
--  GSList **list;
--  GFileInfo *info;
--
--  list = data;
--
--  info = _gtk_file_system_model_get_info (GTK_FILE_SYSTEM_MODEL (model), iter);
+@@ -7294,20 +8010,18 @@
+   list = data;
+ 
+   info = _gtk_file_system_model_get_info (GTK_FILE_SYSTEM_MODEL (model), iter);
 -  *list = g_slist_prepend (*list, g_object_ref (info));
++  if (info != NULL)
++    *list = g_slist_prepend (*list, g_object_ref (info));
  }
  
  static GSList *
@@ -1846,28 +1966,32 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
 -  selection = gtk_tree_view_get_selection (GTK_TREE_VIEW (priv->browse_files_tree_view));
 -  gtk_tree_selection_selected_foreach (selection, selected_foreach_get_info_cb, &result);
-+  current_selection_selected_foreach (impl, selected_foreach_get_file_cb, &result);
++  current_selection_selected_foreach (impl, selected_foreach_get_info_cb, &result);
    result = g_slist_reverse (result);
  
    return result;
-@@ -7379,6 +8047,7 @@
-       gtk_stack_set_visible_child_name (GTK_STACK (priv->browse_files_stack), "empty");
-       gtk_entry_grab_focus_without_selecting (GTK_ENTRY (priv->search_entry));
-     }
-+  current_view_set_file_model (impl, GTK_TREE_MODEL (priv->search_model));
- }
- 
- static void
-@@ -7404,7 +8073,7 @@
+@@ -7403,8 +8117,8 @@
+     return;
  
    if (remove &&
-       gtk_tree_view_get_model (GTK_TREE_VIEW (priv->browse_files_tree_view)) == GTK_TREE_MODEL (priv->search_model))
+-      gtk_tree_view_get_model (GTK_TREE_VIEW (priv->browse_files_tree_view)) == GTK_TREE_MODEL (priv->search_model))
 -    gtk_tree_view_set_model (GTK_TREE_VIEW (priv->browse_files_tree_view), NULL);
++      priv->current_model == GTK_TREE_MODEL (priv->search_model))
 +    current_view_set_file_model (impl, NULL);
  
    g_clear_object (&priv->search_model);
  }
-@@ -7614,7 +8283,7 @@
+@@ -7457,8 +8171,7 @@
+                                         GTK_TREE_SORTABLE_DEFAULT_SORT_COLUMN_ID,
+                                         GTK_SORT_ASCENDING);
+ 
+-  gtk_tree_view_set_model (GTK_TREE_VIEW (priv->browse_files_tree_view),
+-                           GTK_TREE_MODEL (priv->search_model));
++  current_view_set_file_model (impl, GTK_TREE_MODEL (priv->search_model));
+ 
+   gtk_tree_view_column_set_sort_column_id (priv->list_name_column, -1);
+   gtk_tree_view_column_set_sort_column_id (priv->list_time_column, -1);
+@@ -7614,7 +8327,7 @@
      return;
  
    if (remove)
@@ -1876,7 +2000,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    g_set_object (&priv->recent_model, NULL);
  }
-@@ -7667,8 +8336,7 @@
+@@ -7667,8 +8380,7 @@
    GtkFileChooserWidget *impl = load_data->impl;
    GtkFileChooserWidgetPrivate *priv = impl->priv;
  
@@ -1886,7 +2010,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    gtk_tree_view_set_search_column (GTK_TREE_VIEW (priv->browse_files_tree_view), -1);
  
    gtk_tree_view_column_set_sort_column_id (priv->list_name_column, -1);
-@@ -7816,12 +8484,8 @@
+@@ -7816,12 +8528,8 @@
  recent_should_respond (GtkFileChooserWidget *impl)
  {
    GtkFileChooserWidgetPrivate *priv = impl->priv;
@@ -1900,7 +2024,15 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  }
  
  static void
-@@ -7881,29 +8545,40 @@
+@@ -7875,51 +8583,54 @@
+ check_preview_change (GtkFileChooserWidget *impl)
+ {
+   GtkFileChooserWidgetPrivate *priv = impl->priv;
+-  GtkTreePath *path;
++  GtkTreePath *path = NULL;
++  GtkTreeIter iter;
+   GFile *new_file;
+   char *new_display_name;
    GtkTreeModel *model;
    GtkTreeSelection *selection;
  
@@ -1915,20 +2047,17 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
 -        path = gtk_tree_model_get_path (model, &iter);
 +  model = priv->current_model;
 +
-+  if (priv->view_mode == VIEW_MODE_LIST)
++  if (model == NULL)
++    path = NULL;
++  else if (priv->view_mode == VIEW_MODE_LIST)
 +    {
 +      selection = gtk_tree_view_get_selection (GTK_TREE_VIEW (priv->browse_files_tree_view));
 +      if (gtk_tree_selection_get_mode (selection) == GTK_SELECTION_SINGLE ||
 +          gtk_tree_selection_get_mode (selection) == GTK_SELECTION_BROWSE)
 +        {
-+           GtkTreeIter iter;
-+
-+           if (gtk_tree_selection_get_selected (selection, NULL, &iter))
-+             path = gtk_tree_model_get_path (model, &iter);
-+           else
-+             path = NULL;
++          if (gtk_tree_selection_get_selected (selection, NULL, &iter))
++            path = gtk_tree_model_get_path (model, &iter);
 +        }
-+
        else
 -        path = NULL;
 +        {
@@ -1955,13 +2084,34 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
 -    }
 -
 -  if (path)
+-    {
+-      GtkTreeIter iter;
+-
+-      gtk_tree_model_get_iter (model, &iter, path);
+-      gtk_tree_model_get (model, &iter,
+-                          MODEL_COL_FILE, &new_file,
+-                          MODEL_COL_NAME, &new_display_name,
+-                          -1);
+-
+-      gtk_tree_path_free (path);
+-    }
 +    g_assert_not_reached ();
 +
-+  if (path && model)
++  if (path && model && gtk_tree_model_get_iter (model, &iter, path))
++    gtk_tree_model_get (model, &iter,
++                        MODEL_COL_FILE, &new_file,
++                        MODEL_COL_NAME, &new_display_name,
++                        -1);
+   else
      {
-       GtkTreeIter iter;
+       new_file = NULL;
+       new_display_name = NULL;
+     }
++  g_clear_pointer (&path, gtk_tree_path_free);
  
-@@ -7987,14 +8662,12 @@
+   if (new_file != priv->preview_file &&
+       !(new_file && priv->preview_file &&
+@@ -7987,13 +8698,20 @@
    return TRUE;
  }
  
@@ -1972,17 +2122,24 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
 -  GtkFileChooserWidgetPrivate *priv = impl->priv;
 -
 -  if (gtk_tree_view_get_model (GTK_TREE_VIEW (priv->browse_files_tree_view)) == NULL)
--    return;
 +/* GtkTreeSelection or GtkIconView selection changed. */
 +static void
 +list_selection_changed (void                  *selection,
 +                        GtkFileChooserWidget  *impl)
 +{
 +  GtkFileChooserWidgetPrivate *priv = impl->priv;
++
++  /* Detaching the old view can emit selection-changed during a switch. */
++  if (priv->current_model == NULL ||
++      (priv->view_mode == VIEW_MODE_ICON
++       ? selection != priv->browse_files_icon_view ||
++         gtk_icon_view_get_model (GTK_ICON_VIEW (selection)) != priv->current_model
++       : selection != gtk_tree_view_get_selection (GTK_TREE_VIEW (priv->browse_files_tree_view)) ||
++         gtk_tree_view_get_model (GTK_TREE_VIEW (priv->browse_files_tree_view)) != priv->current_model))
+     return;
  
    if (priv->location_entry)
-     update_chooser_entry (impl);
-@@ -8020,14 +8693,33 @@
+@@ -8020,14 +8738,33 @@
                      GtkTreeViewColumn    *column,
                      GtkFileChooserWidget *impl)
  {
@@ -2019,7 +2176,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    if (!gtk_tree_model_get_iter (model, &iter, path))
      return;
-@@ -8048,7 +8740,7 @@
+@@ -8048,7 +8785,7 @@
        priv->action == GTK_FILE_CHOOSER_ACTION_SAVE)
      g_signal_emit_by_name (impl, "file-activated");
  
@@ -2028,7 +2185,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    if (file)
      g_object_unref (file);
-@@ -8079,10 +8771,13 @@
+@@ -8079,10 +8816,13 @@
  update_cell_renderer_attributes (GtkFileChooserWidget *impl)
  {
    GtkFileChooserWidgetPrivate *priv = impl->priv;
@@ -2043,7 +2200,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
                                         "sensitive", MODEL_COL_IS_SENSITIVE,
                                         NULL);
    gtk_tree_view_column_set_attributes (priv->list_name_column,
-@@ -8665,15 +9360,19 @@
+@@ -8665,15 +9405,19 @@
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, browse_files_stack);
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, places_sidebar);
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, places_view);
@@ -2064,7 +2221,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, preview_box);
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, extra_align);
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, extra_and_filters);
-@@ -8692,6 +9391,7 @@
+@@ -8692,6 +9436,7 @@
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, list_type_renderer);
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, list_location_column);
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, list_location_renderer);
@@ -2072,7 +2229,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, new_folder_name_entry);
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, new_folder_create_button);
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, new_folder_error_label);
-@@ -8701,6 +9401,7 @@
+@@ -8701,6 +9446,7 @@
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, rename_file_error_label);
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, rename_file_popover);
    gtk_widget_class_bind_template_child_private (widget_class, GtkFileChooserWidget, remote_warning_bar);
@@ -2080,7 +2237,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    /* And a *lot* of callbacks to bind ... */
    gtk_widget_class_bind_template_callback (widget_class, browse_files_key_press_event_cb);
-@@ -8715,6 +9416,10 @@
+@@ -8715,6 +9461,10 @@
    gtk_widget_class_bind_template_callback (widget_class, file_list_drag_end_cb);
    gtk_widget_class_bind_template_callback (widget_class, list_selection_changed);
    gtk_widget_class_bind_template_callback (widget_class, list_cursor_changed);
@@ -2091,7 +2248,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    gtk_widget_class_bind_template_callback (widget_class, filter_combo_changed);
    gtk_widget_class_bind_template_callback (widget_class, path_bar_clicked);
    gtk_widget_class_bind_template_callback (widget_class, places_sidebar_open_location_cb);
-@@ -8763,6 +9468,18 @@
+@@ -8763,6 +9513,18 @@
                       GDK_ACTION_COPY | GDK_ACTION_MOVE);
    gtk_drag_dest_add_uri_targets (impl->priv->browse_files_tree_view);
  
@@ -2110,7 +2267,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    /* File browser treemodel columns are shared between GtkFileChooser implementations,
     * so we don't set cell renderer attributes in GtkBuilder, but rather keep that
     * in code.
-@@ -8794,6 +9511,7 @@
+@@ -8794,6 +9556,7 @@
     * that priv->icon_size be already setup.
     */
    set_icon_cell_renderer_fixed_size (impl);
@@ -2118,7 +2275,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    atk_obj = gtk_widget_get_accessible (impl->priv->browse_new_folder_button);
    if (GTK_IS_ACCESSIBLE (atk_obj))
-@@ -8845,7 +9563,8 @@
+@@ -8845,7 +9608,8 @@
    priv->show_size_column = TRUE;
    priv->show_type_column = TRUE;
    priv->type_format = TYPE_FORMAT_MIME;
@@ -2128,7 +2285,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    priv->load_state = LOAD_EMPTY;
    priv->reload_state = RELOAD_EMPTY;
    priv->pending_select_files = NULL;
-@@ -8857,6 +9576,7 @@
+@@ -8857,6 +9621,7 @@
    priv->create_folders = TRUE;
    priv->auto_selecting_first_row = FALSE;
    priv->renamed_file = NULL;
@@ -2136,7 +2293,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  
    /* Ensure GTK+ private types used by the template
     * definition before calling gtk_widget_init_template()
-@@ -8865,6 +9585,13 @@
+@@ -8865,6 +9630,13 @@
    g_type_ensure (GTK_TYPE_PLACES_VIEW);
  
    gtk_widget_init_template (GTK_WIDGET (impl));
@@ -2150,7 +2307,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
    gtk_widget_set_size_request (priv->browse_files_tree_view, 280, -1);
  
    set_file_system_backend (impl);
-@@ -8904,6 +9631,259 @@
+@@ -8904,6 +9676,253 @@
                         NULL);
  }
  
@@ -2160,20 +2317,17 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
 +{
 +  GtkFileChooserWidgetPrivate *priv = impl->priv;
 +  GList *icon_selection;
-+  GtkTreePath *icon_selection_path;
++  gboolean valid;
 +
-+  icon_selection = gtk_icon_view_get_selected_items (GTK_ICON_VIEW (priv->browse_files_icon_view));
-+  if (!icon_selection)
++  if (priv->current_model == NULL ||
++      gtk_icon_view_get_model (GTK_ICON_VIEW (priv->browse_files_icon_view)) != priv->current_model)
 +    return FALSE;
 +
-+  icon_selection_path = g_list_nth_data (icon_selection, 0);
-+  gtk_tree_model_get_iter (GTK_TREE_MODEL (priv->current_model),
-+                           iter_out,
-+                           icon_selection_path);
-+
-+  g_list_foreach (icon_selection, (GFunc) gtk_tree_path_free, NULL);
-+  g_list_free (icon_selection);
-+  return TRUE;
++  icon_selection = gtk_icon_view_get_selected_items (GTK_ICON_VIEW (priv->browse_files_icon_view));
++  valid = icon_selection != NULL &&
++          gtk_tree_model_get_iter (priv->current_model, iter_out, icon_selection->data);
++  g_list_free_full (icon_selection, (GDestroyNotify) gtk_tree_path_free);
++  return valid;
 +}
 +
 +static void
@@ -2185,23 +2339,20 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
 +  GtkTreeIter iter;
 +  GList *icon_selection;
 +  GList *elem;
-+  GtkTreePath *icon_selection_path;
++  GtkTreeModel *model = priv->current_model;
 +
++  if (model == NULL || gtk_icon_view_get_model (GTK_ICON_VIEW (priv->browse_files_icon_view)) != model)
++    return;
++
++  g_object_ref (model);
 +  icon_selection = gtk_icon_view_get_selected_items (GTK_ICON_VIEW (priv->browse_files_icon_view));
-+  for (elem = icon_selection; elem; elem = elem->next)
++  for (elem = icon_selection; elem && priv->current_model == model; elem = elem->next)
 +    {
-+      icon_selection_path = elem->data;
-+      gtk_tree_model_get_iter (GTK_TREE_MODEL (priv->current_model),
-+                               &iter,
-+                               icon_selection_path);
-+      (* func) (GTK_TREE_MODEL (priv->current_model),
-+                icon_selection_path,
-+                &iter,
-+                data);
++      if (gtk_tree_model_get_iter (model, &iter, elem->data))
++        func (model, elem->data, &iter, data);
 +    }
-+
-+  g_list_foreach (icon_selection, (GFunc) gtk_tree_path_free, NULL);
-+  g_list_free (icon_selection);
++  g_list_free_full (icon_selection, (GDestroyNotify) gtk_tree_path_free);
++  g_object_unref (model);
 +}
 +
 +static void
@@ -2410,7 +2561,7 @@ diff --git a/gtk/gtkfilechooserwidget.c b/gtk/gtkfilechooserwidget.c
  static void
  gtk_file_chooser_widget_add_choice (GtkFileChooser  *chooser,
                                      const char      *id,
-@@ -9023,4 +10003,3 @@
+@@ -9023,4 +10042,3 @@
  
    return NULL;
  }
