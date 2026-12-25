@@ -1,0 +1,278 @@
+diff --git a/daemon/trashlib/trashexpunge.c b/daemon/trashlib/trashexpunge.c
+--- a/daemon/trashlib/trashexpunge.c
++++ b/daemon/trashlib/trashexpunge.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "trashexpunge.h"
++#include <glib/gstdio.h>
+ 
+ static gsize trash_expunge_initialised;
+ static GHashTable *trash_expunge_queue;
+@@ -15,7 +16,8 @@
+ static GCond trash_expunge_wait;
+ 
+ static void
+-trash_expunge_delete_everything_under (GFile *directory)
++trash_expunge_delete_everything_under (GFile    *directory,
++                                        gboolean  top_level)
+ {
+   GFileEnumerator *enumerator;
+ 
+@@ -43,10 +45,16 @@
+           sub = g_file_get_child (directory, basename);
+ 
+           if (g_file_info_get_file_type (info) == G_FILE_TYPE_DIRECTORY)
+-            trash_expunge_delete_everything_under (sub);
++            trash_expunge_delete_everything_under (sub, FALSE);
+ 
+-          /* do the delete here */
+-          g_file_delete (sub, NULL, NULL);
++          /* The GIO delete hook removes metadata for a whole subtree.
++           * Keep it for each item moved into expunged, but avoid a D-Bus
++           * request per descendant. If an item cannot be removed, its
++           * metadata stays with it until a later expunge succeeds. */
++          if (!top_level && g_file_is_native (sub))
++            g_remove (g_file_peek_path (sub));
++          else
++            g_file_delete (sub, NULL, NULL);
+ 
+           g_object_unref (info);
+           g_object_unref (sub);
+@@ -81,7 +89,7 @@
+           g_hash_table_remove (trash_expunge_queue, directory);
+ 
+           g_mutex_unlock (&trash_expunge_lock);
+-          trash_expunge_delete_everything_under (directory);
++          trash_expunge_delete_everything_under (directory, TRUE);
+           g_mutex_lock (&trash_expunge_lock);
+ 
+           g_object_unref (directory);
+diff --git a/metadata/meta-daemon.c b/metadata/meta-daemon.c
+--- a/metadata/meta-daemon.c
++++ b/metadata/meta-daemon.c
+@@ -63,7 +63,25 @@
+ #ifdef HAVE_GUDEV
+ static GUdevClient *gudev_client = NULL;
+ #endif
+-static GList *dbus_notification_list = NULL;
++static GHashTable *pending_notifications;
++
++static guint
++notification_hash (gconstpointer key)
++{
++  const BusNotificationInfo *info = key;
++
++  return g_str_hash (info->treefile) * 33u + g_str_hash (info->path);
++}
++
++static gboolean
++notification_equal (gconstpointer a, gconstpointer b)
++{
++  const BusNotificationInfo *left = a;
++  const BusNotificationInfo *right = b;
++
++  return g_str_equal (left->treefile, right->treefile) &&
++         g_str_equal (left->path, right->path);
++}
+ 
+ static void
+ tree_info_free (TreeInfo *info)
+@@ -116,8 +134,6 @@
+ static void
+ free_bus_notification_info (BusNotificationInfo *info)
+ {
+-  dbus_notification_list = g_list_remove (dbus_notification_list,
+-                                          info);
+   g_object_unref (info->object);
+   g_source_remove (info->timeout_id);
+   g_free (info->path);
+@@ -134,6 +150,7 @@
+   gvfs_metadata_emit_attribute_changed (info->object,
+                                         info->treefile,
+                                         info->path);
++  g_hash_table_remove (pending_notifications, info);
+   free_bus_notification_info (info);
+   return G_SOURCE_REMOVE;
+ }
+@@ -143,26 +160,17 @@
+                        const gchar  *treefile,
+                        const gchar  *path)
+ {
+-  GList *iter;
++  BusNotificationInfo key = { (char *) treefile, (char *) path, NULL, 0 };
+   BusNotificationInfo *info;
+ 
+-  for (iter = dbus_notification_list; iter != NULL; iter = iter->next)
+-    {
+-      info = iter->data;
+-      if (g_str_equal (info->treefile, treefile) &&
+-          g_str_equal (info->path, path))
+-        {
+-          break;
+-        }
+-    }
+-  if (iter == NULL)
++  info = g_hash_table_lookup (pending_notifications, &key);
++  if (info == NULL)
+     {
+       info = g_new0 (BusNotificationInfo, 1);
+       info->treefile = g_strdup (treefile);
+       info->path = g_strdup (path);
+       info->object = g_object_ref (object);
+-      dbus_notification_list = g_list_prepend (dbus_notification_list,
+-                                               info);
++      g_hash_table_add (pending_notifications, info);
+     }
+   else
+     {
+@@ -176,15 +184,18 @@
+ static void
+ flush_all (gboolean send_pending_notifications)
+ {
+-  BusNotificationInfo *info;
+-
+-  while (dbus_notification_list != NULL)
+-    {
+-      info = (BusNotificationInfo *) dbus_notification_list->data;
++  GHashTableIter iter;
++  gpointer key;
++
++  g_hash_table_iter_init (&iter, pending_notifications);
++  while (g_hash_table_iter_next (&iter, &key, NULL))
++    {
++      BusNotificationInfo *info = key;
++
++      g_hash_table_iter_remove (&iter);
+       if (send_pending_notifications)
+-        notify_attribute_change (info);
+-      else
+-        free_bus_notification_info (info);
++        gvfs_metadata_emit_attribute_changed (info->object, info->treefile, info->path);
++      free_bus_notification_info (info);
+     }
+   g_hash_table_foreach (tree_infos, (GHFunc) flush_single, NULL);
+ }
+@@ -328,6 +339,12 @@
+       return TRUE;
+     }
+ 
++  if (!meta_tree_may_have_metadata (info->tree, arg_path))
++    {
++      gvfs_metadata_complete_remove (object, invocation);
++      return TRUE;
++    }
++
+   if (!meta_tree_remove (info->tree, arg_path))
+     {
+       g_dbus_method_invocation_return_error_literal (invocation,
+@@ -362,6 +379,14 @@
+                                              G_IO_ERROR_NOT_FOUND,
+                                              _("Can’t find metadata file %s"),
+                                              arg_treefile);
++      return TRUE;
++    }
++
++  /* Even an empty source must overwrite an existing destination. */
++  if (!meta_tree_may_have_metadata (info->tree, arg_path) &&
++      !meta_tree_may_have_metadata (info->tree, arg_dest_path))
++    {
++      gvfs_metadata_complete_move (object, invocation);
+       return TRUE;
+     }
+ 
+@@ -511,6 +536,7 @@
+       return 1;
+     }
+ 
++  pending_notifications = g_hash_table_new (notification_hash, notification_equal);
+   tree_infos = g_hash_table_new_full (g_str_hash,
+ 				      g_str_equal,
+ 				      NULL,
+@@ -552,6 +578,7 @@
+                                                 NULL);
+   
+   g_main_loop_run (loop);
++  g_hash_table_unref (pending_notifications);
+   
+   if (skeleton)
+     g_dbus_interface_skeleton_unexport (G_DBUS_INTERFACE_SKELETON (skeleton));
+diff --git a/metadata/metatree.c b/metadata/metatree.c
+--- a/metadata/metatree.c
++++ b/metadata/metatree.c
+@@ -2584,6 +2584,63 @@
+   return res;
+ }
+ 
++/* A journalled write can create a whole chain of parent directories.
++ * Stop the reverse scan as soon as the subtree might exist. Fall back
++ * to the normal operation for non-canonical paths. */
++static gboolean
++check_subtree_key (MetaJournal *journal,
++                   MetaJournalEntryType type,
++                   const char *path,
++                   guint64 mtime,
++                   const char *key,
++                   gpointer value,
++                   char **iter_path,
++                   gpointer user_data)
++{
++  return path[0] == '/' && strstr (path, "//") == NULL &&
++         get_prefix_match (path, *iter_path) == NULL;
++}
++
++static gboolean
++check_subtree_path (MetaJournal *journal,
++                    MetaJournalEntryType type,
++                    const char *path,
++                    guint64 mtime,
++                    const char *source_path,
++                    char **iter_path,
++                    gpointer user_data)
++{
++  /* A copy into an ancestor can also populate the requested subtree.
++   * Ignore removes here: a false positive just costs a journal entry. */
++  return type == JOURNAL_OP_REMOVE_PATH ||
++         (path[0] == '/' && strstr (path, "//") == NULL &&
++          get_prefix_match (path, *iter_path) == NULL &&
++          get_prefix_match (*iter_path, path) == NULL);
++}
++
++/* Used by the single writer before appending a remove or move. */
++gboolean
++meta_tree_may_have_metadata (MetaTree *tree,
++                             const char *path)
++{
++  gboolean result = TRUE;
++
++  g_rw_lock_reader_lock (&metatree_lock);
++  if (tree->journal != NULL && tree->journal->journal_valid &&
++      path[0] == '/' && strstr (path, "//") == NULL &&
++      meta_tree_lookup (tree, path) == NULL)
++    {
++      char *remaining = meta_journal_iterate (tree->journal, path,
++                                              check_subtree_key,
++                                              check_subtree_path, NULL);
++      result = remaining == NULL;
++      g_free (remaining);
++    }
++  g_rw_lock_reader_unlock (&metatree_lock);
++
++  return result;
++}
++
+ gboolean
+ meta_tree_remove (MetaTree *tree,
+ 		  const char *path)
+diff --git a/metadata/metatree.h b/metadata/metatree.h
+--- a/metadata/metatree.h
++++ b/metadata/metatree.h
+@@ -100,6 +100,8 @@
+ 					const char                       *path,
+ 					const char                       *key,
+ 					char                            **value);
++gboolean    meta_tree_may_have_metadata (MetaTree                         *tree,
++					const char                       *path);
+ gboolean    meta_tree_remove           (MetaTree                         *tree,
+ 					const char                       *path);
+ gboolean    meta_tree_copy             (MetaTree                         *tree,
